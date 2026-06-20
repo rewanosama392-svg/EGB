@@ -1,0 +1,28 @@
+# ROS2 build outputs
+build/
+install/
+log/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE / OS files
+.vscode/
+.idea/
+.DS_Store
+
+# ROS logs
+.ros/log/
+
+# Temporary / backup files
+*.bak
+*.tmp
+*~

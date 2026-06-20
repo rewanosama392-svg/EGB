@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+import os
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+import numpy as np
+import cv2
+from cv_bridge import CvBridge, CvBridgeError
+from sensor_msgs.msg import Image
+from message_filters import ApproximateTimeSynchronizer, Subscriber
+from blind_assist.msg import DetectedObject
+
+
+class CameraProcessorNode(Node):
+
+    def __init__(self):
+        super().__init__('camera_processor_node')
+
+        self.declare_parameter('model_path',
+                               os.path.expanduser('~/models/yolov8n.pt'))
+        self.declare_parameter('conf_thresh',    0.35)
+        self.declare_parameter('max_distance',    3.0)
+        self.declare_parameter('camera_hfov',    60.0)
+        self.declare_parameter('min_bbox_area',   500)
+        self.declare_parameter('mirror_image',    True)
+
+        self.model_path    = self.get_parameter('model_path').value
+        self.conf_thresh   = float(self.get_parameter('conf_thresh').value)
+        self.max_distance  = float(self.get_parameter('max_distance').value)
+        self.camera_hfov   = float(self.get_parameter('camera_hfov').value)
+        self.min_bbox_area = int(self.get_parameter('min_bbox_area').value)
+        self.mirror_image  = bool(self.get_parameter('mirror_image').value)
+
+        self.get_logger().info(f'Loading YOLOv8n: {self.model_path}')
+        try:
+            from ultralytics import YOLO
+            import torch
+            torch.set_num_threads(self.torch_threads)
+            self.model = YOLO(self.model_path)
+            self.get_logger().info('YOLOv8n loaded OK')
+        except Exception as e:
+            self.get_logger().error(f'YOLO load failed: {e}')
+            raise
+
+        self.bridge        = CvBridge()
+        self._dist_history = {}   # moving average للمسافة
+
+        sensor_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST, depth=5)
+
+        self.color_sub = Subscriber(
+            self, Image, '/camera/color/image_raw', qos_profile=sensor_qos)
+        self.depth_sub = Subscriber(
+            self, Image, '/camera/depth/image_raw', qos_profile=sensor_qos)
+
+        self.sync = ApproximateTimeSynchronizer(
+            [self.color_sub, self.depth_sub], queue_size=10, slop=0.05)
+        self.sync.registerCallback(self.sync_callback)
+
+        self.pub = self.create_publisher(DetectedObject, '/detected_objects', 50)
+
+        self.get_logger().info(
+            f'Ready | conf={self.conf_thresh} | '
+            f'max={self.max_distance}m | mirror={self.mirror_image}')
+
+    def sync_callback(self, color_msg, depth_msg):
+        self._frame_counter += 1
+        if self._frame_counter % self.process_every_n_frames != 0:
+            return
+        try:
+            frame = self.bridge.imgmsg_to_cv2(color_msg, 'bgr8')
+        except CvBridgeError as e:
+            self.get_logger().warn(f'Color: {e}')
+            return
+        try:
+            depth_array = np.array(
+                self.bridge.imgmsg_to_cv2(depth_msg, '16UC1'),
+                dtype=np.float32)
+        except CvBridgeError as e:
+            self.get_logger().warn(f'Depth: {e}')
+            return
+
+        if self.mirror_image:
+            frame       = cv2.flip(frame, 1)
+            depth_array = cv2.flip(depth_array, 1)
+
+        img_h, img_w = frame.shape[:2]
+
+        try:
+            results = self.model(frame, conf=self.conf_thresh, iou=0.45, imgsz=self.yolo_imgsz, agnostic_nms=True, verbose=False)
+        except Exception as e:
+            self.get_logger().error(f'YOLO: {e}')
+            return
+
+        if not results or results[0].boxes is None:
+            return
+
+        for box in results[0].boxes:
+            conf            = float(box.conf[0])
+            x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+            bbox_area       = (x2 - x1) * (y2 - y1)
+
+            if bbox_area < self.min_bbox_area:
+                continue
+            if bbox_area / (img_w * img_h) < 0.001:
+                continue
+
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+
+            cls_id     = int(box.cls[0])
+            class_name = (self.model.names.get(cls_id, f'obj_{cls_id}')
+                          if hasattr(self.model, 'names')
+                          else f'obj_{cls_id}')
+
+            dist = self._get_distance(depth_array, cx, cy, x1, y1, x2, y2)
+            if dist is None:
+                continue
+
+            # ── Smoothing: moving average من آخر 5 قراءات ────────────────────
+            hist_key = f'{class_name}_{cx // 80}_{cy // 80}'
+            hist     = self._dist_history.setdefault(hist_key, [])
+            hist.append(dist)
+            if len(hist) > 5:
+                hist.pop(0)
+            dist = float(np.median(hist))
+            # ─────────────────────────────────────────────────────────────────
+
+            if dist > self.max_distance:
+                continue
+
+            angle_deg = (cx - img_w / 2.0) / img_w * self.camera_hfov
+            direction = ('left'  if angle_deg < -15.0 else
+                         'right' if angle_deg >  15.0 else 'ahead')
+
+            msg               = DetectedObject()
+            msg.class_name    = class_name
+            msg.distance_meters = float(dist)
+            msg.angle_degrees = float(angle_deg)
+            msg.direction     = direction
+            msg.confidence    = conf
+            msg.center_x      = cx
+            msg.center_y      = cy
+            self.pub.publish(msg)
+
+    def _get_distance(self, depth_array, cx, cy, x1, y1, x2, y2):
+        h, w = depth_array.shape
+
+        # الطريقة الأساسية: median منطقة 20×20 في المركز
+        try:
+            half  = 10
+            patch = depth_array[max(0,cy-half):min(h,cy+half),
+                                 max(0,cx-half):min(w,cx+half)]
+            good  = patch[(patch > 0) & np.isfinite(patch)]
+            if good.size >= 5:
+                return float(np.median(good)) / 500.0
+        except Exception:
+            pass
+
+        # fallback: ربع الـ bbox الأوسط
+        try:
+            bw  = max(1, x2 - x1)
+            bh  = max(1, y2 - y1)
+            reg = depth_array[max(0, y1+bh//4):min(h, y2-bh//4),
+                               max(0, x1+bw//4):min(w, x2-bw//4)]
+            good = reg[(reg > 0) & np.isfinite(reg)]
+            if good.size >= 3:
+                return float(np.median(good)) / 500.0
+        except Exception:
+            pass
+
+        # fallback أخير: bbox كامل
+        try:
+            reg  = depth_array[max(0,y1):min(h,y2+1), max(0,x1):min(w,x2+1)]
+            good = reg[(reg > 0) & np.isfinite(reg)]
+            if good.size > 0:
+                return float(np.median(good)) / 500.0
+        except Exception:
+            pass
+
+        return None
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = CameraProcessorNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

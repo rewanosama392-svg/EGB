@@ -1,0 +1,27 @@
+pytest>=8.0
+python-dotenv>=1.0
+requests>=2.31
+pytest-mock>=3.12
+pytest-cov>=5.0
+numpy>=1.24,<2.4
+opencv-python-headless>=4.8
+
+# Optional OCR engines for Phase 1
+pytesseract>=0.3
+paddleocr>=3.5
+paddlepaddle>=3.3
+
+# Optional offline voice command and translation fallbacks
+vosk>=0.3.45
+sounddevice>=0.5
+argostranslate>=1.11
+SpeechRecognition>=3.10
+edge-tts>=7.0
+
+# Online translation providers (Phase 7)
+deep-translator>=1.11
+
+# Optional development quality tools
+ruff>=0.4
+black>=24.0
+mypy>=1.8
